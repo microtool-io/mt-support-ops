@@ -39,7 +39,7 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
   // Each enabled interval owns its network requests, including ticket detail reads.
   let gate = new AbortController();
   // A read-only installation must explicitly turn on the new write-capable infeed.
-  if (current().enabled && !(notes.enabled() && notes.automatic())) {
+  if (current().enabled && (notes.localOnly || !notes.hasOrigin() || !notes.enabled() || !notes.automatic())) {
     db.prepare('INSERT INTO responder_settings VALUES (?, 0, ?)').run(now(), current().hold);
   }
   if (!current().enabled) gate.abort();
@@ -98,6 +98,7 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
 
   async function configure(field, value) {
     if (!['enabled', 'hold'].includes(field) || typeof value !== 'boolean') throw new Error('Invalid setting');
+    if (field === 'enabled' && value && notes.localOnly) throw new InfeedConflict(notes.accountProblem());
     if (field === 'enabled' && value && !key?.trim()) throw new Error('HubSpot key required');
     const revision = field === 'enabled' ? ++enableRequest : enableRequest;
     if (current()[field] === Number(value)) return;
@@ -308,12 +309,13 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
       if (deliveries.has(ticket.id)) ticket.note = deliveries.get(ticket.id);
     }
     const pending = db.prepare('SELECT count(*) AS count FROM responder_work').get().count;
-    return { releaseNotesOnInfeed: true, notesEnabled: notes.enabled(), automaticNotes: notes.automatic(), enabled: !!enabled, hold: !!hold, tickets, pending, checked: checkpoint.get()?.checked ?? null, accountProblem: notes.accountProblem(), problem, busy };
+    return { localOnly: notes.localOnly, releaseNotesOnInfeed: true, notesEnabled: notes.enabled(), automaticNotes: notes.automatic(), enabled: !!enabled, hold: !!hold, tickets, pending, checked: checkpoint.get()?.checked ?? null, accountProblem: notes.accountProblem(), problem, busy };
   }
 
   async function detail(id) {
     const ticket = lookup.get(id);
     if (!ticket) return null;
+    if (notes.localOnly) return { paused: true, reason: notes.accountProblem() };
     const { signal } = gate;
     if (signal.aborted) return { paused: true };
     if (!await notes.verifyBoundAccount()) return { paused: true, reason: notes.accountProblem() };
@@ -330,6 +332,7 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
   async function release(id) {
     const ticket = lookup.get(id);
     if (!ticket || ticket.state !== 'held') return !!ticket;
+    if (notes.localOnly) throw new InfeedConflict(notes.accountProblem());
     const { signal } = gate;
     if (signal.aborted) throw new InfeedConflict(releasePaused);
     if (!await notes.verifyBoundAccount()) throw new Error('HubSpot account verification required');

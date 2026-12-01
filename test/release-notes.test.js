@@ -23,16 +23,6 @@ test('manual release route survives simultaneous clicks and process loss after H
     await stop();
     await rm(directory, { recursive: true, force: true });
   });
-  const db = new DatabaseSync(join(directory, 'areas.sqlite'));
-  try {
-    createInfeed(db, 'synthetic');
-    const seed = db.prepare('INSERT INTO responder_tickets VALUES (?, ?, 1, ?)');
-    seed.run('12', '2', 'held');
-    seed.run('13', '3', 'held');
-  } finally {
-    db.close();
-  }
-
   const stored = [];
   let accepted;
   const sent = new Promise(resolve => { accepted = resolve; });
@@ -83,8 +73,7 @@ test('manual release route survives simultaneous clicks and process loss after H
   const post = (path, headers = {}) => fetch(origin + '/api/infeed/' + path, { method: 'POST', headers: { Origin: origin, ...headers } });
   const snapshot = async () => (await fetch(origin + '/api/infeed')).json();
   assert.equal((await snapshot()).notesEnabled, false);
-  assert.equal((await post('tickets/13/release')).status, 409);
-  assert.equal((await snapshot()).tickets.find(t => t.id === '13').state, 'held');
+  assert.deepEqual((await snapshot()).tickets, []);
   await t.test('a stale tab must reload before turning on Infeed with release notes', async () => {
     const before = await snapshot();
     for (const headers of [{}, { 'X-MT-Release-Notes': 'unknown' }]) {
@@ -102,6 +91,15 @@ test('manual release route survives simultaneous clicks and process loss after H
     const state = await enabled.json();
     assert.ok(state.enabled && state.notesEnabled && state.automaticNotes);
   });
+  const db = new DatabaseSync(join(directory, 'areas.sqlite'));
+  try {
+    const seed = db.prepare('INSERT INTO responder_tickets VALUES (?, ?, 1, ?)');
+    seed.run('12', '2', 'held');
+    seed.run('13', '3', 'held');
+  } finally {
+    db.close();
+  }
+
   const clicks = await Promise.all([post('tickets/12/release'), post('tickets/12/release')]);
   assert.deepEqual(clicks.map(r => r.status), [200, 200]);
   await sent;
@@ -201,19 +199,42 @@ test('a definitive permission refusal stays visible and recovers when the same k
   assert.equal(posts, 2);
 });
 
-test('read-only upgrade requires activation and never adds jobs to earlier releases', async t => {
-  const db = new DatabaseSync(':memory:');
-  t.after(() => db.close());
-  db.exec(`CREATE TABLE responder_settings(at INTEGER, enabled INTEGER, hold INTEGER);
-    INSERT INTO responder_settings VALUES (1,1,0);
-    CREATE TABLE responder_tickets(id TEXT PRIMARY KEY, thread TEXT, arrived INTEGER, state TEXT);
-    INSERT INTO responder_tickets VALUES ('11','1',2,'automatic')`);
-  const feed = createInfeed(db, 'synthetic', async () => Response.json({ portalId: 123 }), () => 100);
-  assert.equal(feed.snapshot().enabled, false);
-  await feed.configure('enabled', true);
-  assert.equal(feed.snapshot().automaticNotes, true);
-  await feed.release('11');
-  assert.equal(feed.snapshot().tickets[0].note, undefined);
+test('unverified legacy data stays local across restart, including directories bound after intake', async t => {
+  for (const bound of [false, true]) {
+    const directory = await mkdtemp(join(tmpdir(), 'mt-legacy-'));
+    const path = join(directory, 'areas.sqlite');
+    let db = new DatabaseSync(path);
+    t.after(async () => { db.close(); await rm(directory, { recursive: true, force: true }); });
+    db.exec(`CREATE TABLE responder_settings(at INTEGER, enabled INTEGER, hold INTEGER);
+      INSERT INTO responder_settings VALUES (1,1,1);
+      CREATE TABLE responder_tickets(id TEXT PRIMARY KEY, thread TEXT, arrived INTEGER, state TEXT);
+      INSERT INTO responder_tickets VALUES ('11','1',2,'automatic'), ('12','2',2,'held');
+      CREATE TABLE responder_work(thread TEXT PRIMARY KEY, inbox TEXT, due INTEGER, attempts INTEGER);
+      INSERT INTO responder_work VALUES ('3','1',0,0)`);
+    if (bound) db.exec(`CREATE TABLE note_settings(id INTEGER PRIMARY KEY, account TEXT, enabled INTEGER);
+      INSERT INTO note_settings VALUES(1,'123',1);
+      CREATE TABLE automatic_note_settings(id INTEGER PRIMARY KEY, since INTEGER);
+      INSERT INTO automatic_note_settings VALUES(1,1)`);
+    let calls = 0;
+    for (const key of ['synthetic-original', 'synthetic-replacement']) {
+      const feed = createInfeed(db, key, () => { calls++; throw Error('unexpected provider call'); });
+      if (bound) db.exec(`INSERT OR IGNORE INTO release_notes(ticket,account,reference,phase,message,due)
+        VALUES('11','123','legacy-reference','pending','queued',0)`);
+      assert.equal(feed.snapshot().enabled, false);
+      assert.equal(feed.snapshot().localOnly, true);
+      await assert.rejects(feed.configure('enabled', true), /ownership is unverified/);
+      await assert.rejects(feed.release('12'), /ownership is unverified/);
+      assert.match((await feed.detail('12')).reason, /separate private MT_DATA_DIR/);
+      await Promise.all([feed.poll(), feed.notes.work(), feed.release('11')]);
+      assert.equal(calls, 0);
+      assert.deepEqual(feed.snapshot().tickets.map(row => row.state), ['held', 'automatic']);
+      assert.equal(feed.snapshot().pending, 1);
+      assert.equal(db.prepare('SELECT count(*) AS n FROM release_notes').get().n, Number(bound));
+      assert.equal(db.prepare('SELECT count(*) AS n FROM responder_origin').get().n, 0);
+      db.close();
+      db = new DatabaseSync(path);
+    }
+  }
 });
 
 test('an Off request during account verification cancels activation', async t => {
@@ -320,4 +341,28 @@ test('a failed startup identity check pauses intake and a later successful check
   assert.equal(attempts, 2);
   assert.equal(restarted.snapshot().checked, time);
   assert.equal(restarted.snapshot().accountProblem, '');
+});
+
+test('pending-only legacy intake is retained, and an empty previously bound directory keeps its account', async t => {
+  for (const pending of [true, false]) {
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    db.exec(`CREATE TABLE note_settings(id INTEGER PRIMARY KEY, account TEXT, enabled INTEGER);
+      INSERT INTO note_settings VALUES(1,'123',1);
+      CREATE TABLE responder_work(thread TEXT PRIMARY KEY, inbox TEXT, due INTEGER, attempts INTEGER)`);
+    if (pending) db.exec("INSERT INTO responder_work VALUES ('5','7',0,0)");
+    let account = 456, calls = 0;
+    const feed = createInfeed(db, 'synthetic', () => { calls++; return Response.json({ portalId: account }); });
+    if (pending) {
+      await assert.rejects(feed.configure('enabled', true), /ownership is unverified/);
+      assert.equal(calls, 0);
+      assert.equal(feed.snapshot().pending, 1);
+    } else {
+      await assert.rejects(feed.configure('enabled', true), /account changed/);
+      account = 123;
+      await feed.configure('enabled', true);
+      assert.equal(feed.snapshot().enabled, true);
+      assert.equal(db.prepare('SELECT account FROM responder_origin').get().account, '123');
+    }
+  }
 });
