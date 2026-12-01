@@ -11,10 +11,15 @@ permissions:
 
 jobs:
   smoke-test:
+    name: smoke-test (${{ matrix.check }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        include:
+          - { os: ubuntu-24.04, check: ubuntu-24.04 }
+          - { os: macos-latest, check: macos-latest }
+          - { os: windows-latest, check: windows-latest }
+          - { os: ubuntu-24.04, check: ubuntu-24.04 minimum, version: '24.14.0' }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
@@ -26,8 +31,15 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '24.18.0'
+          node-version: ${{ matrix.version || '24.22.3' }}
           package-manager-cache: false
+
+      - name: Record runtime and check JavaScript syntax
+        shell: bash
+        run: |
+          node --version
+          npm --version
+          git ls-files -z -- '*.js' '*.mjs' | xargs -0 -n 1 node --check
 
       - name: Check startup, workspace storage, and HubSpot behavior
         run: node --test
