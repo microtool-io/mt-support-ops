@@ -7,6 +7,9 @@ const pagesPerInbox = 5;
 const workPerPoll = 40;
 const defaults = { enabled: 0, hold: 1 };
 
+class InfeedConflict extends Error {}
+const releasePaused = 'New releases require Infeed to be on. Refresh the ticket before releasing.';
+
 export function createInfeed(db, key, request = fetch, now = Date.now) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS responder_settings (
@@ -233,6 +236,10 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
         if (first.items[0].id === job.thread) {
           db.exec('BEGIN IMMEDIATE');
           try {
+            if (signal.aborted || !current().enabled) {
+              db.exec('ROLLBACK');
+              return false;
+            }
             const saved = db.prepare('INSERT INTO responder_tickets VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING')
               .run(id, job.thread, arrived, settings.hold ? 'held' : 'automatic');
             if (saved.changes && !settings.hold) notes.enqueue(id);
@@ -323,9 +330,12 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
   async function release(id) {
     const ticket = lookup.get(id);
     if (!ticket || ticket.state !== 'held') return !!ticket;
+    const { signal } = gate;
+    if (signal.aborted) throw new InfeedConflict(releasePaused);
     if (!await notes.verifyBoundAccount()) throw new Error('HubSpot account verification required');
     db.exec('BEGIN IMMEDIATE');
     try {
+      if (signal.aborted || !current().enabled) throw new InfeedConflict(releasePaused);
       const result = db.prepare("UPDATE responder_tickets SET state = 'manual' WHERE id = ? AND state = 'held'").run(id);
       if (result.changes) notes.enqueue(id);
       db.exec('COMMIT');
@@ -372,7 +382,8 @@ export async function serveInfeed(req, res, port, feed, path) {
       return send(200, feed.snapshot());
     }
     send(404, { error: 'Unknown infeed route' });
-  } catch {
+  } catch (error) {
+    if (error instanceof InfeedConflict) return send(409, { error: error.message });
     send(503, { error: 'Infeed request unavailable' });
   }
 }

@@ -83,7 +83,7 @@ test('manual release route survives simultaneous clicks and process loss after H
   const post = (path, headers = {}) => fetch(origin + '/api/infeed/' + path, { method: 'POST', headers: { Origin: origin, ...headers } });
   const snapshot = async () => (await fetch(origin + '/api/infeed')).json();
   assert.equal((await snapshot()).notesEnabled, false);
-  assert.equal((await post('tickets/13/release')).status, 503);
+  assert.equal((await post('tickets/13/release')).status, 409);
   assert.equal((await snapshot()).tickets.find(t => t.id === '13').state, 'held');
   await t.test('a stale tab must reload before turning on Infeed with release notes', async () => {
     const before = await snapshot();
@@ -108,8 +108,15 @@ test('manual release route survives simultaneous clicks and process loss after H
   assert.equal(stored.length, 1);
   assert.match(stored[0].properties.hs_note_body, /^AI Responder released this ticket manually\. Release reference: /);
   assert.equal(stored[0].associations[0].to.id, '12');
+  assert.equal((await post('enabled/off')).status, 200);
+  const staleRelease = await post('tickets/13/release');
+  assert.equal(staleRelease.status, 409);
+  assert.match((await staleRelease.json()).error, /Infeed to be on/);
+  assert.equal((await snapshot()).tickets.find(t => t.id === '13').state, 'held');
   await stop();
   origin = await start();
+  assert.equal((await snapshot()).enabled, false);
+  assert.equal((await post('tickets/13/release')).status, 409);
   await post('tickets/12/release');
   let ticket;
   for (let attempt = 0; attempt < 100; attempt++) {

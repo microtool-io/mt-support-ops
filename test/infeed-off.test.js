@@ -66,3 +66,28 @@ test('Off prevents even an explicit message refresh on a previously accepted tic
   assert.deepEqual(await feed.detail('8'), { paused: true });
   assert.equal(calls, 0);
 });
+
+test('Off during account verification invalidates the old release even after re-enabling', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const identity = () => Response.json({ portalId: 123 });
+  const first = createInfeed(db, 'synthetic', identity);
+  await first.configure('enabled', true);
+  db.prepare("INSERT INTO responder_tickets VALUES ('15','2',1,'held')").run();
+  let finish;
+  let calls = 0;
+  const restarted = createInfeed(db, 'rotated-test-key', () => ++calls === 1
+    ? new Promise(resolve => { finish = resolve; }) : identity());
+  const oldRelease = restarted.release('15');
+  await restarted.configure('enabled', false);
+  await assert.rejects(restarted.release('15'), /Infeed to be on/);
+  assert.equal(calls, 1);
+  await restarted.configure('enabled', true);
+  finish(identity());
+  await assert.rejects(oldRelease, /Infeed to be on/);
+  assert.equal(restarted.snapshot().tickets[0].state, 'held');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM release_notes').get().n, 0);
+  await Promise.all([restarted.release('15'), restarted.release('15')]);
+  assert.equal(restarted.snapshot().tickets[0].state, 'manual');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM release_notes').get().n, 1);
+});

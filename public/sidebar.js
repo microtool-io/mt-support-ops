@@ -70,13 +70,13 @@ function feedStatus(message) {
 
 function showTicketAction(ticket) {
   let action = noteStatus[ticket.note] ?? states[ticket.state][1];
-  if (ticket.state === 'held') action = feed.notesEnabled
+  if (ticket.state === 'held') action = feed.enabled && feed.notesEnabled
     ? 'Release will add an AI Responder internal note to this ticket.'
     : 'Turn on Infeed to enable release with a HubSpot note.';
   if (ticket.state === 'held' && feed.accountProblem) action = feed.accountProblem;
   document.getElementById('ticket-action').textContent = action;
   releaseButton.hidden = ticket.state !== 'held';
-  releaseButton.disabled = savingFeed || !feed.notesEnabled || !!feed.accountProblem;
+  releaseButton.disabled = savingFeed || !feed.enabled || !feed.notesEnabled || !!feed.accountProblem;
 }
 
 async function openTicketPanel(id) {
@@ -151,6 +151,10 @@ async function loadFeed(path = '') {
         ? { 'X-MT-Release-Notes': infeedEnabled.dataset.releaseNotes } : {},
       method: path ? 'POST' : 'GET', signal: AbortSignal.timeout(15000),
     });
+    if (path.endsWith('/release') && response.status === 409) {
+      await loadFeed();
+      return;
+    }
     if (enabling && response.status === 409) throw new Error('Reload the Responder to enable Infeed with internal release notes.');
     if (!response.ok) throw new Error(enabling
       ? 'Infeed could not start. Check the HubSpot Service Key and account, then try again.'
@@ -174,7 +178,7 @@ async function changeFeed(path) {
   if (feed) {
     infeedEnabled.disabled = !connected && !feed.enabled;
     holdEnabled.disabled = false;
-    releaseButton.disabled = !feed.notesEnabled || !!feed.accountProblem;
+    releaseButton.disabled = !feed.enabled || !feed.notesEnabled || !!feed.accountProblem;
   }
 }
 
