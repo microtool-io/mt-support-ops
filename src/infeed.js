@@ -58,7 +58,7 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
       signal.throwIfAborted();
       return data;
     }
-    if (result.status === 404 && missingAllowed) return null;
+    if (result.status === 404 && missingAllowed) return undefined;
     if (result.status === 429) {
       const seconds = Number(result.headers.get('retry-after'));
       retryAt = now() + Math.max(60, Number.isFinite(seconds) ? seconds : 60) * 1000;
@@ -126,8 +126,16 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
   const forget = db.prepare('DELETE FROM responder_work WHERE thread = ?');
 
   function ticketIds(thread) {
-    const links = thread.threadAssociations;
-    return (Array.isArray(links) ? links : [links]).map(link => link?.associatedTicketId).filter(validId);
+    const references = thread.threadAssociations ?? [];
+    const links = Array.isArray(references) ? references : [references];
+    const ids = [];
+    for (const link of links) {
+      if (!link || typeof link !== 'object' || Array.isArray(link)) throw new Error('Unexpected HubSpot response.');
+      if (links.length === 1 && link.associatedTicketId == null) return [];
+      if (!validId(link.associatedTicketId)) throw new Error('Unexpected HubSpot response.');
+      ids.push(link.associatedTicketId);
+    }
+    return ids;
   }
 
   function replayWindow(inbox) {
@@ -197,8 +205,14 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
 
   async function route(signal, job) {
     const thread = await read(signal, 'threads/' + job.thread, { association: 'TICKET' }, true);
-    if (thread === null || thread.archived || thread.spam || String(thread.inboxId) !== job.inbox) return true;
-    if (thread.id !== job.thread) throw new Error('Unexpected HubSpot response.');
+    if (thread === undefined) return true; // Confirmed HTTP 404.
+    if (thread?.id !== job.thread || !validId(String(thread.inboxId)) ||
+        (typeof thread.inboxId !== 'string' && !Number.isSafeInteger(thread.inboxId)) ||
+        (thread.archived !== undefined && typeof thread.archived !== 'boolean') ||
+        (thread.spam !== undefined && typeof thread.spam !== 'boolean')) {
+      throw new Error('Unexpected HubSpot response.');
+    }
+    if (thread.archived || thread.spam || String(thread.inboxId) !== job.inbox) return true;
     const ids = ticketIds(thread);
     if (!ids.length) return false;
     const unknown = ids.filter(id => !lookup.get(id));
@@ -215,6 +229,7 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
       for (const id of unknown) {
         const first = await page(signal, 'threads', { associatedTicketId: id, sort: 'id', limit: '1' });
         if (!first.items.length || signal.aborted) return false;
+        if (first.items.length !== 1 || !validId(first.items[0]?.id)) throw new Error('Unexpected HubSpot response.');
         if (first.items[0].id === job.thread) {
           db.exec('BEGIN IMMEDIATE');
           try {
