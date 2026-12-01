@@ -8,6 +8,9 @@ function noteBody(job) {
 
 export function createReleaseNotes(db, key, request = fetch, now = Date.now) {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS responder_origin (
+      id INTEGER PRIMARY KEY CHECK(id=1), account TEXT NOT NULL
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS note_settings (
       id INTEGER PRIMARY KEY CHECK(id=1), account TEXT NOT NULL, enabled INTEGER NOT NULL
     ) STRICT;
@@ -21,6 +24,18 @@ export function createReleaseNotes(db, key, request = fetch, now = Date.now) {
     ) STRICT;
   `);
   const settings = db.prepare('SELECT * FROM note_settings WHERE id=1');
+  const origin = db.prepare('SELECT account FROM responder_origin WHERE id=1');
+  // Older versions could bind after intake. Only a binding recorded before the
+  // first provider record establishes ownership for this installation.
+  const recorded = origin.get();
+  const hasHistory = db.prepare(`SELECT EXISTS(SELECT 1 FROM responder_tickets)
+    OR EXISTS(SELECT 1 FROM responder_work) OR EXISTS(SELECT 1 FROM release_notes)
+    OR EXISTS(SELECT 1 FROM responder_scans) OR EXISTS(SELECT 1 FROM responder_cursors)
+    OR EXISTS(SELECT 1 FROM responder_sync) AS present`).get().present;
+  const localOnly = recorded ? recorded.account !== settings.get()?.account : !!hasHistory;
+  const provenanceProblem = localOnly
+    ? 'Historical HubSpot ownership is unverified. Records are local-only. Start a fresh installation in a separate private MT_DATA_DIR.'
+    : '';
   const next = db.prepare(`SELECT release_notes.*, responder_tickets.state FROM release_notes
     JOIN responder_tickets ON responder_tickets.id=release_notes.ticket
     WHERE (state='manual' OR (state='automatic' AND EXISTS(SELECT 1 FROM automatic_note_settings))) AND phase IN ('pending','uncertain')
@@ -30,7 +45,7 @@ export function createReleaseNotes(db, key, request = fetch, now = Date.now) {
   // The service key is fixed for the lifetime of this server. Never persist its verification.
   let verifiedAccount;
   let verification;
-  let accountProblem = '';
+  let accountProblem = provenanceProblem;
   let retryVerificationAt = 0;
 
   async function call(path, payload) {
@@ -56,8 +71,9 @@ export function createReleaseNotes(db, key, request = fetch, now = Date.now) {
   }
 
   async function verifyBoundAccount() {
-    const expected = settings.get()?.account;
-    if (!expected) return false;
+    if (localOnly) return false;
+    const expected = origin.get()?.account;
+    if (!expected || expected !== settings.get()?.account) return false;
     if (verifiedAccount === expected) return true;
     if (now() < retryVerificationAt) return false;
     if (!verification) {
@@ -82,9 +98,12 @@ export function createReleaseNotes(db, key, request = fetch, now = Date.now) {
 
   // Called in the same transaction that turns intake on.
   function bind(account, since) {
+    if (localOnly) throw new Error(provenanceProblem);
     const saved = db.prepare(`INSERT INTO note_settings VALUES(1,?,1)
       ON CONFLICT(id) DO UPDATE SET enabled=1 WHERE account=excluded.account`).run(account);
     if (!saved.changes) throw new Error('HubSpot account changed');
+    db.prepare('INSERT INTO responder_origin VALUES (1,?) ON CONFLICT DO NOTHING').run(account);
+    if (origin.get().account !== account) throw new Error('HubSpot account changed');
     db.prepare('INSERT INTO automatic_note_settings VALUES(1,?) ON CONFLICT DO NOTHING').run(since);
     verifiedAccount = account;
     accountProblem = '';
@@ -188,5 +207,5 @@ export function createReleaseNotes(db, key, request = fetch, now = Date.now) {
       running = false;
     }
   }
-  return { accountId, verifyBoundAccount, accountProblem: () => accountProblem, bind, enqueue, work, enabled: () => !!settings.get()?.enabled, automatic: () => !!db.prepare('SELECT id FROM automatic_note_settings').get() };
+  return { localOnly, hasOrigin: () => !!origin.get(), accountId, verifyBoundAccount, accountProblem: () => accountProblem, bind, enqueue, work, enabled: () => !!settings.get()?.enabled, automatic: () => !!db.prepare('SELECT id FROM automatic_note_settings').get() };
 }

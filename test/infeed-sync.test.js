@@ -14,6 +14,7 @@ function installation(t, pageSize = 100) {
   const scans = [];
   let db = new DatabaseSync(path);
   let time = Date.UTC(2026, 0, 1);
+  const detailReplies = new Map();
   let failCursor;
   let failureStatus;
   t.after(() => {
@@ -35,6 +36,7 @@ function installation(t, pageSize = 100) {
     if (url.pathname.endsWith('/inboxes')) return Response.json({ results: [{ type: 'HELP_DESK', id: '1' }] });
     const detail = /\/threads\/(\d+)(\/messages)?$/.exec(url.pathname);
     if (detail) {
+      if (!detail[2] && detailReplies.has(detail[1])) return detailReplies.get(detail[1]).clone();
       if (!detail[2]) return Response.json(threads.get(detail[1]) ?? null, { status: threads.has(detail[1]) ? 200 : 404 });
       assert.equal(q.get('sort'), 'createdAt');
       const history = [...messages.get(detail[1])].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -65,7 +67,7 @@ function installation(t, pageSize = 100) {
     messages.set(id, [{ type: 'MESSAGE', direction: 'INCOMING', createdAt: date }]);
     return thread;
   }
-  const api = { add, clock, messages, scans, failAt(cursor, status = 503) { failCursor = cursor; failureStatus = status; },
+  const api = { add, clock, messages, scans, detailReplies, failAt(cursor, status = 503) { failCursor = cursor; failureStatus = status; },
     feed: createInfeed(db, 'synthetic', read, () => time),
     restart() {
       db.close();
@@ -199,4 +201,50 @@ test('resume discovers a ticket from before Off and excludes a ticket that arriv
   assert.deepEqual(env.feed.snapshot().tickets.map(({ id, note }) => [id, note]), [
     ['43', 'queued'], ['41', 'queued'],
   ]);
+});
+
+test('incomplete thread detail retains durable work until a valid response routes it once', async t => {
+  const env = installation(t);
+  await env.feed.configure('enabled', true);
+  await env.feed.configure('hold', false);
+  env.add('51', env.clock());
+  const invalid = [{}, null, { id: '52', inboxId: '2', archived: true },
+    { id: '51', inboxId: {} }, { id: '51', inboxId: '1', spam: 'false' },
+    { id: '51', inboxId: '1', threadAssociations: [{ associatedTicketId: '51' }, {}] }];
+  for (const body of invalid) {
+    env.detailReplies.set('51', Response.json(body));
+    env.clock(3600001);
+    await env.feed.poll();
+    const snapshot = env.feed.snapshot();
+    assert.equal(snapshot.pending, 1);
+    assert.equal(snapshot.checked, null);
+    assert.equal(snapshot.problem, 'Unexpected HubSpot response.');
+    assert.deepEqual(snapshot.tickets, []);
+    env.restart();
+    assert.equal(env.feed.snapshot().pending, 1);
+  }
+  env.detailReplies.delete('51');
+  env.clock(3600001);
+  await env.feed.poll();
+  await env.feed.poll();
+  const recovered = env.feed.snapshot();
+  assert.equal(recovered.pending, 0);
+  assert.equal(recovered.problem, '');
+  assert.deepEqual(recovered.tickets.map(({id, state, note}) => [id, state, note]), [['51', 'automatic', 'queued']]);
+});
+
+test('confirmed missing, archived, spam and moved threads retire without a ticket', async t => {
+  const env = installation(t);
+  await env.feed.configure('enabled', true);
+  for (const id of ['61','62','63','64']) env.add(id, env.clock());
+  env.detailReplies.set('61', new Response(null, { status: 404 }));
+  env.detailReplies.set('62', Response.json({ id: '62', inboxId: '1', archived: true }));
+  env.detailReplies.set('63', Response.json({ id: '63', inboxId: '1', spam: true }));
+  env.detailReplies.set('64', Response.json({ id: '64', inboxId: '2' }));
+  await env.feed.poll();
+  const result = env.feed.snapshot();
+  assert.equal(result.pending, 0);
+  assert.deepEqual(result.tickets, []);
+  assert.equal(result.problem, '');
+  assert.ok(result.checked);
 });

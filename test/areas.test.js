@@ -26,8 +26,10 @@ test('areas survive replacing the application and stay scoped to their installat
   }
 
   async function start(dir, storage) {
+    const env = { ...process.env, MT_DATA_DIR: storage, PORT: '0' };
+    delete env.HUBSPOT_SERVICE_KEY;
     const child = spawn(process.execPath, ['src/main.js'], {
-      cwd: dir, env: { ...process.env, MT_DATA_DIR: storage, PORT: '0' },
+      cwd: dir, env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const exited = once(child, 'exit');

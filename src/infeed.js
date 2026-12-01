@@ -7,6 +7,9 @@ const pagesPerInbox = 5;
 const workPerPoll = 40;
 const defaults = { enabled: 0, hold: 1 };
 
+class InfeedConflict extends Error {}
+const releasePaused = 'New releases require Infeed to be on. Refresh the ticket before releasing.';
+
 export function createInfeed(db, key, request = fetch, now = Date.now) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS responder_settings (
@@ -36,7 +39,7 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
   // Each enabled interval owns its network requests, including ticket detail reads.
   let gate = new AbortController();
   // A read-only installation must explicitly turn on the new write-capable infeed.
-  if (current().enabled && !(notes.enabled() && notes.automatic())) {
+  if (current().enabled && (notes.localOnly || !notes.hasOrigin() || !notes.enabled() || !notes.automatic())) {
     db.prepare('INSERT INTO responder_settings VALUES (?, 0, ?)').run(now(), current().hold);
   }
   if (!current().enabled) gate.abort();
@@ -58,7 +61,7 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
       signal.throwIfAborted();
       return data;
     }
-    if (result.status === 404 && missingAllowed) return null;
+    if (result.status === 404 && missingAllowed) return undefined;
     if (result.status === 429) {
       const seconds = Number(result.headers.get('retry-after'));
       retryAt = now() + Math.max(60, Number.isFinite(seconds) ? seconds : 60) * 1000;
@@ -95,6 +98,7 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
 
   async function configure(field, value) {
     if (!['enabled', 'hold'].includes(field) || typeof value !== 'boolean') throw new Error('Invalid setting');
+    if (field === 'enabled' && value && notes.localOnly) throw new InfeedConflict(notes.accountProblem());
     if (field === 'enabled' && value && !key?.trim()) throw new Error('HubSpot key required');
     const revision = field === 'enabled' ? ++enableRequest : enableRequest;
     if (current()[field] === Number(value)) return;
@@ -126,8 +130,16 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
   const forget = db.prepare('DELETE FROM responder_work WHERE thread = ?');
 
   function ticketIds(thread) {
-    const links = thread.threadAssociations;
-    return (Array.isArray(links) ? links : [links]).map(link => link?.associatedTicketId).filter(validId);
+    const references = thread.threadAssociations ?? [];
+    const links = Array.isArray(references) ? references : [references];
+    const ids = [];
+    for (const link of links) {
+      if (!link || typeof link !== 'object' || Array.isArray(link)) throw new Error('Unexpected HubSpot response.');
+      if (links.length === 1 && link.associatedTicketId == null) return [];
+      if (!validId(link.associatedTicketId)) throw new Error('Unexpected HubSpot response.');
+      ids.push(link.associatedTicketId);
+    }
+    return ids;
   }
 
   function replayWindow(inbox) {
@@ -197,8 +209,14 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
 
   async function route(signal, job) {
     const thread = await read(signal, 'threads/' + job.thread, { association: 'TICKET' }, true);
-    if (thread === null || thread.archived || thread.spam || String(thread.inboxId) !== job.inbox) return true;
-    if (thread.id !== job.thread) throw new Error('Unexpected HubSpot response.');
+    if (thread === undefined) return true; // Confirmed HTTP 404.
+    if (thread?.id !== job.thread || !validId(String(thread.inboxId)) ||
+        (typeof thread.inboxId !== 'string' && !Number.isSafeInteger(thread.inboxId)) ||
+        (thread.archived !== undefined && typeof thread.archived !== 'boolean') ||
+        (thread.spam !== undefined && typeof thread.spam !== 'boolean')) {
+      throw new Error('Unexpected HubSpot response.');
+    }
+    if (thread.archived || thread.spam || String(thread.inboxId) !== job.inbox) return true;
     const ids = ticketIds(thread);
     if (!ids.length) return false;
     const unknown = ids.filter(id => !lookup.get(id));
@@ -215,9 +233,14 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
       for (const id of unknown) {
         const first = await page(signal, 'threads', { associatedTicketId: id, sort: 'id', limit: '1' });
         if (!first.items.length || signal.aborted) return false;
+        if (first.items.length !== 1 || !validId(first.items[0]?.id)) throw new Error('Unexpected HubSpot response.');
         if (first.items[0].id === job.thread) {
           db.exec('BEGIN IMMEDIATE');
           try {
+            if (signal.aborted || !current().enabled) {
+              db.exec('ROLLBACK');
+              return false;
+            }
             const saved = db.prepare('INSERT INTO responder_tickets VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING')
               .run(id, job.thread, arrived, settings.hold ? 'held' : 'automatic');
             if (saved.changes && !settings.hold) notes.enqueue(id);
@@ -286,12 +309,13 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
       if (deliveries.has(ticket.id)) ticket.note = deliveries.get(ticket.id);
     }
     const pending = db.prepare('SELECT count(*) AS count FROM responder_work').get().count;
-    return { releaseNotesOnInfeed: true, notesEnabled: notes.enabled(), automaticNotes: notes.automatic(), enabled: !!enabled, hold: !!hold, tickets, pending, checked: checkpoint.get()?.checked ?? null, accountProblem: notes.accountProblem(), problem, busy };
+    return { localOnly: notes.localOnly, releaseNotesOnInfeed: true, notesEnabled: notes.enabled(), automaticNotes: notes.automatic(), enabled: !!enabled, hold: !!hold, tickets, pending, checked: checkpoint.get()?.checked ?? null, accountProblem: notes.accountProblem(), problem, busy };
   }
 
   async function detail(id) {
     const ticket = lookup.get(id);
     if (!ticket) return null;
+    if (notes.localOnly) return { paused: true, reason: notes.accountProblem() };
     const { signal } = gate;
     if (signal.aborted) return { paused: true };
     if (!await notes.verifyBoundAccount()) return { paused: true, reason: notes.accountProblem() };
@@ -308,9 +332,13 @@ export function createInfeed(db, key, request = fetch, now = Date.now) {
   async function release(id) {
     const ticket = lookup.get(id);
     if (!ticket || ticket.state !== 'held') return !!ticket;
+    if (notes.localOnly) throw new InfeedConflict(notes.accountProblem());
+    const { signal } = gate;
+    if (signal.aborted) throw new InfeedConflict(releasePaused);
     if (!await notes.verifyBoundAccount()) throw new Error('HubSpot account verification required');
     db.exec('BEGIN IMMEDIATE');
     try {
+      if (signal.aborted || !current().enabled) throw new InfeedConflict(releasePaused);
       const result = db.prepare("UPDATE responder_tickets SET state = 'manual' WHERE id = ? AND state = 'held'").run(id);
       if (result.changes) notes.enqueue(id);
       db.exec('COMMIT');
@@ -357,7 +385,8 @@ export async function serveInfeed(req, res, port, feed, path) {
       return send(200, feed.snapshot());
     }
     send(404, { error: 'Unknown infeed route' });
-  } catch {
+  } catch (error) {
+    if (error instanceof InfeedConflict) return send(409, { error: error.message });
     send(503, { error: 'Infeed request unavailable' });
   }
 }

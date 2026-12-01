@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset HUBSPOT_SERVICE_KEY
 
 export PORT=${PORT:-4318}
 base_url="http://127.0.0.1:$PORT"

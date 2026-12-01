@@ -70,13 +70,13 @@ function feedStatus(message) {
 
 function showTicketAction(ticket) {
   let action = noteStatus[ticket.note] ?? states[ticket.state][1];
-  if (ticket.state === 'held') action = feed.notesEnabled
+  if (ticket.state === 'held') action = feed.enabled && feed.notesEnabled
     ? 'Release will add an AI Responder internal note to this ticket.'
     : 'Turn on Infeed to enable release with a HubSpot note.';
   if (ticket.state === 'held' && feed.accountProblem) action = feed.accountProblem;
   document.getElementById('ticket-action').textContent = action;
   releaseButton.hidden = ticket.state !== 'held';
-  releaseButton.disabled = savingFeed || !feed.notesEnabled || !!feed.accountProblem;
+  releaseButton.disabled = savingFeed || !feed.enabled || !feed.notesEnabled || !!feed.accountProblem;
 }
 
 async function openTicketPanel(id) {
@@ -101,11 +101,11 @@ async function openTicketPanel(id) {
 function renderFeed(data) {
   if (!data.releaseNotesOnInfeed) throw new Error('Restart CS Ops with the updated server, then reload this page.');
   feed = data;
-  hubSpotSection.hidden = !connected && !data.enabled && !data.tickets.length;
+  hubSpotSection.hidden = !connected && !data.localOnly && !data.enabled && !data.tickets.length;
   renderWorkspace();
   infeedEnabled.checked = data.enabled;
   holdEnabled.checked = data.hold;
-  infeedEnabled.disabled = savingFeed || (!connected && !data.enabled);
+  infeedEnabled.disabled = savingFeed || data.localOnly || (!connected && !data.enabled);
   holdEnabled.disabled = savingFeed;
   document.getElementById('no-tickets').hidden = data.tickets.length > 0;
   let message = 'Infeed is off.';
@@ -151,7 +151,11 @@ async function loadFeed(path = '') {
         ? { 'X-MT-Release-Notes': infeedEnabled.dataset.releaseNotes } : {},
       method: path ? 'POST' : 'GET', signal: AbortSignal.timeout(15000),
     });
-    if (enabling && response.status === 409) throw new Error('Reload the Responder to enable Infeed with internal release notes.');
+    if (path.endsWith('/release') && response.status === 409) {
+      await loadFeed();
+      return;
+    }
+    if (enabling && response.status === 409) throw new Error((await response.json()).error);
     if (!response.ok) throw new Error(enabling
       ? 'Infeed could not start. Check the HubSpot Service Key and account, then try again.'
       : 'Could not confirm the change. Refresh to check its saved state.');
@@ -172,9 +176,9 @@ async function changeFeed(path) {
   await loadFeed(path);
   savingFeed = false;
   if (feed) {
-    infeedEnabled.disabled = !connected && !feed.enabled;
+    infeedEnabled.disabled = feed.localOnly || (!connected && !feed.enabled);
     holdEnabled.disabled = false;
-    releaseButton.disabled = !feed.notesEnabled || !!feed.accountProblem;
+    releaseButton.disabled = !feed.enabled || !feed.notesEnabled || !!feed.accountProblem;
   }
 }
 
@@ -230,7 +234,7 @@ async function refreshHubSpotConnection() {
     // A failed check leaves the sidebar connection hidden.
   } finally {
     connected = status === 'connected';
-    hubSpotSection.hidden = !connected && !feed?.enabled && !feed?.tickets.length;
+    hubSpotSection.hidden = !connected && !feed?.localOnly && !feed?.enabled && !feed?.tickets.length;
     if (!savingFeed) void loadFeed();
     renderWorkspace();
     const result = hubSpotMessages.get(status) ?? hubSpotMessages.get('unavailable');
