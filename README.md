@@ -14,15 +14,15 @@ cd mt-support-ops
 npm start
 ```
 
-The instructions above follow development on main. To retrieve the current published baseline in a separate directory, run the following from its parent directory and follow the README in that snapshot. Development changes are recorded in the [changelog](CHANGELOG.md).
+The instructions above follow development on main. Once the v0.2.0 experimental prerelease is published, use the following command from a new parent directory to retrieve that exact snapshot.
 
 ```sh
-git clone --branch v0.1.4 --depth 1 https://github.com/microtool-io/mt-support-ops.git
+git clone --branch v0.2.0 --depth 1 https://github.com/microtool-io/mt-support-ops.git
 cd mt-support-ops
 git rev-parse HEAD
 ```
 
-Compare the commit with the [published release record](https://github.com/microtool-io/mt-support-ops/releases). Use a separate private data directory for each installation.
+Compare the printed commit with the one in the [published release notes](https://github.com/microtool-io/mt-support-ops/releases). For a fresh installation, set `MT_DATA_DIR` to an empty private directory and run `npm start`. For an existing installation, follow [Upgrading from 0.1.x](#upgrading-from-01x).
 
 Open <http://127.0.0.1:4318>. Click **+** beside **Business areas**, enter a sample name, and choose **Create area**. Refresh and select the saved area in the sidebar to reopen it. Press Ctrl+C in the terminal to stop the server.
 
@@ -40,6 +40,16 @@ different directories. Area names accept up to 100 UTF-16 code units after trimm
 **Run one server process per installation data directory.** Stop the previous process before an upgrade. This restriction relies on the operator. On Windows, use an account-private directory and check its ACLs.
 
 **Recovery restriction.** Open an older restored database only in isolated, credential-free storage. A saved pending job can predate an accepted external note. Keep the provider credential absent and never resume provider operations from the restored copy. Reconciliation or quarantine of restored jobs and verified account ownership are prerequisites for resumption. The application cannot detect arbitrary restoration. Restore verification and coordinated shutdown are deferred.
+
+## Upgrading from 0.1.x
+
+Stop the old server before starting v0.2.0, then reload any open browser tabs. Choose the data directory before running `npm start`.
+
+- **Historical HubSpot records.** Older versions could save an account binding after collecting data. If the directory contains historical tickets, pending work, checkpoints or note jobs whose ownership cannot be verified, v0.2.0 preserves them for local inspection and blocks provider reads, new releases and delivery of old notes from those records. Keep the key unset when inspecting that directory. For new provider activity, use a fresh, empty, private `MT_DATA_DIR` and enable Infeed with the intended test account. Opening the old directory in older software with a credential bypasses this protection.
+- **Empty, previously bound directory.** Reuse it with its original account. Once v0.2.0 establishes ownership before the first record, the saved queue can resume after a restart or same-account key rotation.
+- **Release consent.** Turn Infeed on before releasing a held ticket. Switching it off pauses new manual and automatic releases. Held tickets stay held. On a verified installation, notes accepted before Off can finish or reconcile after a restart. Historical release decisions are never backfilled.
+
+For restored copies, follow the [credential-free recovery restriction](#business-area-storage).
 
 ## Check a HubSpot connection
 
@@ -94,8 +104,6 @@ The Conversations API is used for reads. Manual and automatic releases can add a
 ### Add a HubSpot note on release
 
 Turning on Infeed enables note delivery on the same connection. The connection check verifies inbox access. The app verifies each write separately by reading the note back from its ticket. HubSpot ticket-write permission also grants wider ticket access, so grant it only to the intended service key.
-
-After updating an installation, stop the old server, start the updated checkout with `npm start` and reload the browser. Existing installations with historical HubSpot records and no binding established by this version before the first record are local-only, including older directories with a saved account. Their tickets, checkpoints, work and note jobs stay intact. Provider reads, new releases and delivery from those records are blocked. To start fresh, stop the server, choose a new empty private MT_DATA_DIR, and enable Infeed there with the intended test account. Keep the old directory for local inspection. Reopening it in older software with a credential bypasses this protection. An empty previously bound installation still requires its original account. A tab left open from the older version must reload before it can turn on note delivery. Existing release decisions are never backfilled.
 
 With Hold on, open a held ticket and choose **Release**. With Hold off, the responder releases new tickets automatically. The note identifies which release occurred. The app saves the decision and a unique note reference together. The ticket panel shows delivery progress and confirms when the internal **AI Responder** note is verified on the ticket. If the server loses the create response, it checks the ticket for that reference after restart. An uncertain send is never automatically repeated. If the panel asks for review, inspect the ticket timeline before taking further action.
 
