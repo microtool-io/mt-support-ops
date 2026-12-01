@@ -1,20 +1,28 @@
 # mt-support-ops
 
-A B2B customer support operations workspace where you can create a named business area and reopen it from the sidebar.
+An early-stage, independently maintained support operations workspace. Create local business areas, inspect a HubSpot test connection and route incoming Help Desk tickets into a held or released queue. A release can add a verified internal CRM note. “AI Responder” is the label for a deterministic action. The application currently runs no language model.
 
-This milestone is for local evaluation with sample names and a HubSpot test account. The API listens on loopback
-and has no user authentication. Before sharing a deployment, configure and test
-server-side access controls and backup restoration.
+Use this preview for controlled local development with synthetic data or a specifically authorized test account. The server listens on loopback and trusts the local operator. Shared deployments, real customer operations and unrestricted external evaluation require further access-control and recovery work.
 
 ## Run locally
 
-On Windows, macOS, and Linux, use Node.js 24.14.0 or newer within the 24.x series, with npm. You can skip `npm install` because the shell has no package dependencies.
+On Windows, macOS and Linux, use a maintained, security-patched Node.js 24.x with npm. The compatibility floor is 24.14.0. That version emits an experimental SQLite warning. You can skip `npm install` because the shell has no package dependencies.
 
 ```sh
 git clone https://github.com/microtool-io/mt-support-ops.git
 cd mt-support-ops
 npm start
 ```
+
+The instructions above follow development on main. To retrieve the current published baseline in a separate directory, run the following from its parent directory and follow the README in that snapshot. Development changes are recorded in the [changelog](CHANGELOG.md).
+
+```sh
+git clone --branch v0.1.4 --depth 1 https://github.com/microtool-io/mt-support-ops.git
+cd mt-support-ops
+git rev-parse HEAD
+```
+
+Compare the commit with the [published release record](https://github.com/microtool-io/mt-support-ops/releases). Use a separate private data directory for each installation.
 
 Open <http://127.0.0.1:4318>. Click **+** beside **Business areas**, enter a sample name, and choose **Create area**. Refresh and select the saved area in the sidebar to reopen it. Press Ctrl+C in the terminal to stop the server.
 
@@ -29,6 +37,10 @@ persistent local directory private to the server account (0700 on Unix). Keep th
 path when replacing or updating the application. Give independent installations
 different directories. Area names accept up to 100 UTF-16 code units after trimming.
 
+**Run one server process per installation data directory.** Stop the previous process before an upgrade. This restriction relies on the operator. On Windows, use an account-private directory and check its ACLs.
+
+**Recovery restriction.** Open an older restored database only in isolated, credential-free storage. A saved pending job can predate an accepted external note. Keep the provider credential absent and never resume provider operations from the restored copy. Reconciliation or quarantine of restored jobs and verified account ownership are prerequisites for resumption. The application cannot detect arbitrary restoration. Restore verification and coordinated shutdown are deferred.
+
 ## Check a HubSpot connection
 
 Use a HubSpot developer test account with Help Desk set up and sample data. A
@@ -39,12 +51,12 @@ under **Development → Keys → Service Keys**. Give it a descriptive name such
 in the **Created via** label on new notes. This scope can also read conversations. The app's check
 requests only inbox metadata.
 
-### Company-managed installation
+### Configure a controlled test installation
 
-Store the company's own Service Key in its deployment secret manager. Configure
+Store the authorized test account's Service Key in operator-managed secret storage. Configure
 the service to inject it as `HUBSPOT_SERVICE_KEY` at every start, grant secret
 access only to the app's service identity and authorized administrators, and
-use the standard `npm start` command. Keep separate credentials for test and production. Without a configured
+use the standard `npm start` command. Use only synthetic or specifically authorized test data in this preview. Without a configured
 key the workspace starts with HubSpot disconnected.
 
 ### Verify and rotate
@@ -100,6 +112,10 @@ responses and need no key. The startup check uses an available loopback port.
 ```sh
 node --test
 ```
+
+## Contributing and reporting
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development, testing and releases, [SECURITY.md](SECURITY.md) for confidential reporting, and [CHANGELOG.md](CHANGELOG.md) for user-visible changes. The project is distributed under the [MIT license](LICENSE).
 
 ## Collapse and expand motion
 
